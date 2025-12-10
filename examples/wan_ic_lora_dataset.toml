@@ -1,0 +1,23 @@
+# Dataset configuration for IC-LoRA (In-Context LoRA) training with Wan
+#
+# This trains video-to-video transformations using paired videos.
+# Each target video must have a corresponding reference video with the same filename.
+
+resolutions = [512]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 7
+frame_buckets = [1, 33, 65, 97]
+
+[[directory]]
+# Target videos go here - these are the outputs the model learns to generate
+path = '/path/to/target_videos'
+
+# Reference/control videos go here - these provide the conditioning context
+# Files must have the same name (stem) as the corresponding target videos
+control_path = '/path/to/reference_videos'
+
+# Optional: caption prefix to add to all captions in this directory
+# caption_prefix = 'transform the video: '
+

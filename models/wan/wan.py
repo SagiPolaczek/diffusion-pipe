@@ -279,12 +279,30 @@ class WanPipeline(BasePipeline):
 
     def get_call_vae_fn(self, vae_and_clip):
         is_i2v = self.model_type in ('i2v', 'flf2v', 'i2v_v2')
-        def fn(tensor):
+        conditioning_mode = self.model_config.get('conditioning_mode', 'none')
+
+        def fn(*args):
+            # Handle both single tensor and (tensor, reference_tensor) for IC-LoRA
+            if len(args) == 1:
+                tensor = args[0]
+                reference_tensor = None
+            elif len(args) == 2:
+                tensor, reference_tensor = args
+            else:
+                raise RuntimeError(f'Unexpected number of args: {len(args)}')
+
             vae = vae_and_clip.vae
             p = next(vae.parameters())
             tensor = tensor.to(p.device, p.dtype)
             latents = vae_encode(tensor, self.vae)
             ret = {'latents': latents}
+
+            # IC-LoRA: encode reference video (using 'control_latents' key for consistency with other models)
+            if reference_tensor is not None and conditioning_mode == 'reference_video':
+                reference_tensor = reference_tensor.to(p.device, p.dtype)
+                assert reference_tensor.ndim == 5, f'Reference video must be 5D tensor (B,C,F,H,W), got shape {reference_tensor.shape}'
+                control_latents = vae_encode(reference_tensor, self.vae)
+                ret['control_latents'] = control_latents
 
             if is_i2v:
                 assert tensor.ndim == 5, f'i2v/flf2v must train on videos, got tensor with shape {tensor.shape}'
@@ -335,6 +353,14 @@ class WanPipeline(BasePipeline):
         # No CLIP for i2v_v2 (Wan2.2)
         clip_context = inputs['clip_context'] if self.model_type in ('i2v', 'flf2v') else None
 
+        # IC-LoRA: get reference latents if present (stored as 'control_latents' for consistency)
+        conditioning_mode = self.model_config.get('conditioning_mode', 'none')
+        reference_latents = inputs.get('control_latents', None)
+        is_ic_lora = (conditioning_mode == 'reference_video' and reference_latents is not None)
+
+        if is_ic_lora:
+            reference_latents = reference_latents.float()
+
         if self.cache_text_embeddings:
             text_embeddings_or_ids = inputs['text_embeddings']
             seq_lens_or_text_mask = inputs['seq_lens']
@@ -366,12 +392,22 @@ class WanPipeline(BasePipeline):
         target = x_0 - x_1
 
         # timestep input to model needs to be in range [0, 1000]
-        t = t * 1000
+        t_scaled = t * 1000
 
-        return (
-            (x_t, y, t, text_embeddings_or_ids, seq_lens_or_text_mask, clip_context),
-            (target, mask),
-        )
+        if is_ic_lora:
+            # IC-LoRA mode: pass reference latents and create per-token timesteps
+            # Reference tokens get t=0 (clean), target tokens get sampled t
+            # The InitialLayer will handle concatenation after patch embedding
+            return (
+                (x_t, y, t_scaled, text_embeddings_or_ids, seq_lens_or_text_mask, clip_context, reference_latents),
+                (target, mask),
+            )
+        else:
+            # Standard mode: no reference latents
+            return (
+                (x_t, y, t_scaled, text_embeddings_or_ids, seq_lens_or_text_mask, clip_context, None),
+                (target, mask),
+            )
 
     def to_layers(self):
         transformer = self.transformer
@@ -434,9 +470,13 @@ class InitialLayer(nn.Module):
             if torch.is_floating_point(item):
                 item.requires_grad_(True)
 
-        x, y, t, text_embeddings_or_ids, seq_lens_or_text_mask, clip_fea = inputs
+        x, y, t, text_embeddings_or_ids, seq_lens_or_text_mask, clip_fea, reference_latents = inputs
         bs, channels, f, h, w = x.shape
-        if clip_fea.numel() == 0:
+
+        # Check if we have reference latents (IC-LoRA mode)
+        is_ic_lora = (reference_latents is not None and reference_latents.numel() > 0)
+
+        if clip_fea is None or clip_fea.numel() == 0:
             clip_fea = None
 
         if self.text_encoder is not None:
@@ -463,17 +503,61 @@ class InitialLayer(nn.Module):
             y = torch.cat([mask, y], dim=1)
             x = [torch.cat([u, v], dim=0) for u, v in zip(x, y)]
 
-        # embeddings
+        # embeddings for target latents
         x = [self.patch_embedding(u.unsqueeze(0)) for u in x]
         grid_sizes = torch.stack(
             [torch.tensor(u.shape[2:], dtype=torch.long) for u in x])
         x = [u.flatten(2).transpose(1, 2) for u in x]
-        seq_lens = torch.tensor([u.size(1) for u in x], dtype=torch.long)
-        seq_len = seq_lens.max()
-        x = torch.cat([
-            torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))],
-                      dim=1) for u in x
-        ])
+        target_seq_lens = torch.tensor([u.size(1) for u in x], dtype=torch.long)
+        target_seq_len = target_seq_lens.max().item()
+
+        # IC-LoRA: process reference latents and concatenate
+        if is_ic_lora:
+            # Embed reference latents (clean, no noise)
+            ref_x = [self.patch_embedding(u.unsqueeze(0)) for u in reference_latents]
+            ref_x = [u.flatten(2).transpose(1, 2) for u in ref_x]
+            ref_seq_lens = torch.tensor([u.size(1) for u in ref_x], dtype=torch.long)
+            ref_seq_len = ref_seq_lens.max().item()
+
+            # Combined sequence length
+            combined_seq_len = ref_seq_len + target_seq_len
+
+            # Pad and concatenate: [reference, target]
+            combined_x = []
+            for ref_u, target_u, ref_len, target_len in zip(ref_x, x, ref_seq_lens, target_seq_lens):
+                # Pad reference to max ref length
+                ref_padded = torch.cat([ref_u, ref_u.new_zeros(1, ref_seq_len - ref_u.size(1), ref_u.size(2))], dim=1)
+                # Pad target to max target length
+                target_padded = torch.cat([target_u, target_u.new_zeros(1, target_seq_len - target_u.size(1), target_u.size(2))], dim=1)
+                # Concatenate: [reference, target]
+                combined_x.append(torch.cat([ref_padded, target_padded], dim=1))
+            x = torch.cat(combined_x)
+
+            # Update sequence lengths to combined
+            seq_lens = ref_seq_lens + target_seq_lens
+            seq_len = combined_seq_len
+
+            # Create per-token timesteps: reference tokens get t=0, target tokens get sampled t
+            # t shape: (bs,) or (bs, 1) -> need (bs, combined_seq_len)
+            if t.dim() == 1:
+                t_target = t.unsqueeze(-1).expand(-1, target_seq_len)  # (bs, target_seq_len)
+            else:
+                t_target = t.expand(-1, target_seq_len)
+            t_ref = torch.zeros(bs, ref_seq_len, device=t.device, dtype=t.dtype)  # reference: t=0
+            t = torch.cat([t_ref, t_target], dim=1)  # (bs, combined_seq_len)
+
+            # Store reference sequence length for later (to extract target for loss)
+            # We'll pass this through as metadata
+            self._ref_seq_len = ref_seq_len
+        else:
+            # Standard mode: just pad target sequences
+            seq_len = target_seq_len
+            seq_lens = target_seq_lens
+            x = torch.cat([
+                torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))],
+                          dim=1) for u in x
+            ])
+            self._ref_seq_len = 0
 
         # time embeddings
         time_embed_seq_len = seq_len
@@ -507,7 +591,11 @@ class InitialLayer(nn.Module):
         seq_lens = seq_lens.to(x.device)
         grid_sizes = grid_sizes.to(x.device)
 
-        return make_contiguous(x, e, e0, seq_lens, grid_sizes, self.freqs, context)
+        # Store ref_seq_len in grid_sizes tensor for passing through pipeline
+        # We'll encode it as a negative value in an extra row
+        ref_seq_len_tensor = torch.tensor([[self._ref_seq_len]], device=grid_sizes.device, dtype=grid_sizes.dtype)
+
+        return make_contiguous(x, e, e0, seq_lens, grid_sizes, self.freqs, context, ref_seq_len_tensor)
 
 
 class TransformerLayer(nn.Module):
@@ -519,13 +607,16 @@ class TransformerLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x, e, e0, seq_lens, grid_sizes, freqs, context = inputs
+        x, e, e0, seq_lens, grid_sizes, freqs, context, ref_seq_len_tensor = inputs
+
+        # Get ref_seq_len for IC-LoRA RoPE handling
+        ref_seq_len = ref_seq_len_tensor[0, 0].item()
 
         self.offloader.wait_for_block(self.block_idx)
-        x = self.block(x, e0, seq_lens, grid_sizes, freqs, context, None)
+        x = self.block(x, e0, seq_lens, grid_sizes, freqs, context, None, ref_seq_len=ref_seq_len)
         self.offloader.submit_move_blocks_forward(self.block_idx)
 
-        return make_contiguous(x, e, e0, seq_lens, grid_sizes, freqs, context)
+        return make_contiguous(x, e, e0, seq_lens, grid_sizes, freqs, context, ref_seq_len_tensor)
 
 
 class FinalLayer(nn.Module):
@@ -539,7 +630,17 @@ class FinalLayer(nn.Module):
 
     @torch.autocast('cuda', dtype=AUTOCAST_DTYPE)
     def forward(self, inputs):
-        x, e, e0, seq_lens, grid_sizes, freqs, context = inputs
+        x, e, e0, seq_lens, grid_sizes, freqs, context, ref_seq_len_tensor = inputs
+
+        # IC-LoRA: extract only target portion (skip reference tokens)
+        ref_seq_len = ref_seq_len_tensor[0, 0].item()
+        if ref_seq_len > 0:
+            # Extract target portion only for output
+            x = x[:, ref_seq_len:, ...]
+            # Adjust time embeddings if needed
+            if e.size(1) > 1:
+                e = e[:, ref_seq_len:, ...]
+
         x = self.head(x, e)
         x = self.unpatchify(x, grid_sizes)
         return torch.stack(x, dim=0)

@@ -37,7 +37,18 @@ def rope_params(max_seq_len, dim, theta=10000):
 
 
 @torch.amp.autocast('cuda', enabled=False)
-def rope_apply(x, grid_sizes, freqs):
+def rope_apply(x, grid_sizes, freqs, ref_seq_len=0):
+    """
+    Apply 3D RoPE to input tensor.
+    
+    Args:
+        x: Input tensor [B, L, num_heads, head_dim]
+        grid_sizes: Grid dimensions [B, 3] containing (F, H, W)
+        freqs: Precomputed frequency parameters
+        ref_seq_len: If > 0, indicates IC-LoRA mode where the sequence contains
+                     [reference (ref_seq_len), target (seq_len)] and both should
+                     get the same positional encodings.
+    """
     n, c = x.size(2), x.size(3) // 2
 
     # split freqs
@@ -48,9 +59,7 @@ def rope_apply(x, grid_sizes, freqs):
     for i, (f, h, w) in enumerate(grid_sizes.tolist()):
         seq_len = f * h * w
 
-        # precompute multipliers
-        x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float32).reshape(
-            seq_len, n, -1, 2))
+        # precompute frequency multipliers for one video
         freqs_i = torch.cat([
             freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
             freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
@@ -58,9 +67,29 @@ def rope_apply(x, grid_sizes, freqs):
         ],
                             dim=-1).reshape(seq_len, 1, -1)
 
-        # apply rotary embedding
-        x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
-        x_i = torch.cat([x_i, x[i, seq_len:]])
+        if ref_seq_len > 0:
+            # IC-LoRA mode: apply same RoPE to both reference and target portions
+            # Reference tokens: [0, ref_seq_len)
+            # Target tokens: [ref_seq_len, ref_seq_len + seq_len)
+            
+            # Apply RoPE to reference portion
+            ref_x = torch.view_as_complex(x[i, :ref_seq_len].to(torch.float32).reshape(
+                ref_seq_len, n, -1, 2))
+            ref_x = torch.view_as_real(ref_x * freqs_i).flatten(2)
+            
+            # Apply RoPE to target portion (same positions as reference)
+            target_x = torch.view_as_complex(x[i, ref_seq_len:ref_seq_len + seq_len].to(torch.float32).reshape(
+                seq_len, n, -1, 2))
+            target_x = torch.view_as_real(target_x * freqs_i).flatten(2)
+            
+            # Concatenate and add any remaining padding
+            x_i = torch.cat([ref_x, target_x, x[i, ref_seq_len + seq_len:]])
+        else:
+            # Standard mode: apply RoPE only to first seq_len tokens
+            x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float32).reshape(
+                seq_len, n, -1, 2))
+            x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
+            x_i = torch.cat([x_i, x[i, seq_len:]])
 
         # append to collection
         output.append(x_i)
@@ -124,13 +153,14 @@ class WanSelfAttention(nn.Module):
         self.norm_q = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
         self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
 
-    def forward(self, x, seq_lens, grid_sizes, freqs):
+    def forward(self, x, seq_lens, grid_sizes, freqs, ref_seq_len=0):
         r"""
         Args:
             x(Tensor): Shape [B, L, num_heads, C / num_heads]
             seq_lens(Tensor): Shape [B]
             grid_sizes(Tensor): Shape [B, 3], the second dimension contains (F, H, W)
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
+            ref_seq_len(int): If > 0, IC-LoRA mode - reference sequence length for RoPE
         """
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
 
@@ -144,8 +174,8 @@ class WanSelfAttention(nn.Module):
         q, k, v = qkv_fn(x)
 
         x = flash_attention(
-            q=rope_apply(q, grid_sizes, freqs),
-            k=rope_apply(k, grid_sizes, freqs),
+            q=rope_apply(q, grid_sizes, freqs, ref_seq_len=ref_seq_len),
+            k=rope_apply(k, grid_sizes, freqs, ref_seq_len=ref_seq_len),
             v=v,
             k_lens=seq_lens,
             window_size=self.window_size)
@@ -283,6 +313,7 @@ class WanAttentionBlock(nn.Module):
         freqs,
         context,
         context_lens,
+        ref_seq_len=0,
     ):
         r"""
         Args:
@@ -291,13 +322,14 @@ class WanAttentionBlock(nn.Module):
             seq_lens(Tensor): Shape [B], length of each sequence in batch
             grid_sizes(Tensor): Shape [B, 3], the second dimension contains (F, H, W)
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
+            ref_seq_len(int): If > 0, IC-LoRA mode - reference sequence length for RoPE
         """
         e = (self.modulation.unsqueeze(0) + e).chunk(6, dim=2)
 
         # self-attention
         y = self.self_attn(
             self.norm1(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2),
-            seq_lens, grid_sizes, freqs)
+            seq_lens, grid_sizes, freqs, ref_seq_len=ref_seq_len)
         x = x + y * e[2].squeeze(2)
         del y
 
