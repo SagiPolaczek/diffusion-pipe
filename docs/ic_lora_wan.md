@@ -42,10 +42,12 @@ my_dataset/
     └── ...
 ```
 
-**Important:**
+**⚠️ Critical Requirements:**
 - Reference and target videos must have **identical filenames** (matched by stem)
-- Videos should have the **same resolution and frame count**
+- Videos **MUST** have **identical resolution AND frame count** (enforced at runtime)
 - Captions can be in `.txt` files with the same stem, or in a `captions.json`
+
+The system will raise an error if reference and target videos have different shapes.
 
 ### Dataset Config (`wan_ic_lora_dataset.toml`)
 
@@ -194,11 +196,26 @@ IC-LoRA is ideal for learning consistent video transformations:
 - Use smaller resolution in `resolutions`
 - Use fewer frames in `frame_buckets`
 
+### Shape Mismatch Error
+
+If you see an error like:
+```
+IC-LoRA requires reference and target videos to have identical shape.
+Reference: torch.Size([1, 3, 81, 512, 512]), Target: torch.Size([1, 3, 65, 512, 512])
+```
+
+This means your reference and target videos have different frame counts or resolutions:
+- Ensure all paired videos have **exactly** the same number of frames
+- Ensure all paired videos have **exactly** the same resolution
+- Re-encode videos if needed using ffmpeg:
+  ```bash
+  ffmpeg -i input.mp4 -vf "scale=512:512,fps=16" -frames:v 81 output.mp4
+  ```
+
 ### Training Loss Not Decreasing
 
 - Ensure reference and target videos are properly paired
 - Check that filenames match exactly (stem comparison)
-- Verify videos have the same resolution and frame count
 - Try increasing learning rate or LoRA rank
 
 ### Cache Issues

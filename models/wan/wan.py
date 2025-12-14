@@ -279,14 +279,19 @@ class WanPipeline(BasePipeline):
 
     def get_call_vae_fn(self, vae_and_clip):
         is_i2v = self.model_type in ('i2v', 'flf2v', 'i2v_v2')
+
         conditioning_mode = self.model_config.get('conditioning_mode', 'none')
 
         def fn(*args):
             # Handle both single tensor and (tensor, reference_tensor) for IC-LoRA
             if len(args) == 1:
+                if conditioning_mode != 'none':
+                    raise RuntimeError(f'Unexpected number of args: {len(args)}. Conditioning mode: {conditioning_mode}')
                 tensor = args[0]
                 reference_tensor = None
             elif len(args) == 2:
+                if conditioning_mode != 'reference_video':
+                    raise RuntimeError(f'Unexpected number of args: {len(args)}. Conditioning mode: {conditioning_mode}')
                 tensor, reference_tensor = args
             else:
                 raise RuntimeError(f'Unexpected number of args: {len(args)}')
@@ -301,6 +306,12 @@ class WanPipeline(BasePipeline):
             if reference_tensor is not None and conditioning_mode == 'reference_video':
                 reference_tensor = reference_tensor.to(p.device, p.dtype)
                 assert reference_tensor.ndim == 5, f'Reference video must be 5D tensor (B,C,F,H,W), got shape {reference_tensor.shape}'
+                # IC-LoRA requires reference and target to have identical shape (frames and resolution)
+                assert reference_tensor.shape == tensor.shape, (
+                    f'IC-LoRA requires reference and target videos to have identical shape. '
+                    f'Reference: {reference_tensor.shape}, Target: {tensor.shape}. '
+                    f'Ensure both videos have the same number of frames and resolution.'
+                )
                 control_latents = vae_encode(reference_tensor, self.vae)
                 ret['control_latents'] = control_latents
 
@@ -360,6 +371,11 @@ class WanPipeline(BasePipeline):
 
         if is_ic_lora:
             reference_latents = reference_latents.float()
+            # Validate that reference and target latents have identical shape
+            assert reference_latents.shape == latents.shape, (
+                f'IC-LoRA requires reference and target latents to have identical shape. '
+                f'Reference: {reference_latents.shape}, Target: {latents.shape}'
+            )
 
         if self.cache_text_embeddings:
             text_embeddings_or_ids = inputs['text_embeddings']
