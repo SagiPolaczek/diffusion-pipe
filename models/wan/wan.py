@@ -529,6 +529,18 @@ class InitialLayer(nn.Module):
 
         # IC-LoRA: process reference latents and concatenate
         if is_ic_lora:
+            # For I2V models, reference latents also need the mask+conditioning padding
+            # to match the expected input channels (e.g., 36 = 16 latent + 4 mask + 16 first frame)
+            if self.i2v or self.flf2v or self.i2v_v2:
+                # Create zero padding with same structure as y (mask + first frame conditioning)
+                # reference_latents shape: (bs, 16, f, h, w)
+                ref_f = reference_latents[0].shape[1]  # temporal dim
+                ref_h = reference_latents[0].shape[2]
+                ref_w = reference_latents[0].shape[3]
+                # Create zero mask (4 channels) + zero first-frame latent (16 channels) = 20 channels
+                ref_padding = torch.zeros((20, ref_f, ref_h, ref_w), device=reference_latents[0].device, dtype=reference_latents[0].dtype)
+                reference_latents = [torch.cat([u, ref_padding], dim=0) for u in reference_latents]
+            
             # Embed reference latents (clean, no noise)
             ref_x = [self.patch_embedding(u.unsqueeze(0)) for u in reference_latents]
             ref_x = [u.flatten(2).transpose(1, 2) for u in ref_x]

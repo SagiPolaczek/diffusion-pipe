@@ -37,7 +37,7 @@ class Cache:
     def init(self):
         print('[CACHE] Initializing')
         # create database
-        self.con = sqlite3.connect(self.metadata_db, autocommit=False)
+        self.con = sqlite3.connect(self.metadata_db)
 
         # check fingerprint, clear cache if different
         self.con.execute('CREATE TABLE IF NOT EXISTS fingerprint(value)')
